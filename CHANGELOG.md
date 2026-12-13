@@ -1,4 +1,9 @@
 # CHANGELOG
+## v0.5.8
+
+- Check silent, read-only environmental, power and battery sensors against timestamped cloud data. Two mismatches switch only the affected measurement to a precise cloud subscription. Two matching local reporting cycles restore local delivery.
+- Report persistent sensor data issues in Home Assistant. Controls, events and dedicated lock battery routes are unchanged.
+
 ## v0.5.7
 
 - Keep both M30 Pro battery properties on precise cloud subscriptions: lithium (9.1) and AA dry batteries (4.1003). The local gateway cannot read either property; other properties and device events retain their selected local route.

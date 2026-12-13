@@ -83,7 +83,9 @@ def load_client(source):
         node for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == 'MIoTClient')
     names = {
-        'sub_prop', 'unsub_prop', 'sub_event', 'remove_device_async',
+        'watch_measurement', '__measurement_active', '__measurement_route',
+        '__measurement_notify', 'sub_prop', 'unsub_prop', 'sub_event',
+        'remove_device_async',
         'get_prop_async', '__refresh_props_from_cloud',
         '__refresh_props_from_gw', '__refresh_props_from_lan',
         '__refresh_props_from_local',
@@ -121,12 +123,17 @@ def load_client(source):
             ONLINE='online', OFFLINE='offline'),
         'asyncio': asyncio,
         'traceback': traceback,
+        'DEFAULT_INTEGRATION_LANGUAGE': 'en',
         'REFRESH_PROPS_DELAY': 0.2,
         'REFRESH_PROPS_RETRY_DELAY': 3,
     }
     # Load production method bodies without importing Home Assistant itself.
     exec(  # pylint: disable=exec-used
         compile(module, str(SOURCE_PATH), 'exec'), namespace)
+    namespace['MIoTClient'].freshness = types.SimpleNamespace(
+        overrides=lambda _did: (), forget=lambda _key: None,
+        cloud_primary=lambda _did: None,
+        push=lambda _key, _value: None, accept_cloud=lambda _row: True)
     return namespace['MIoTClient']
 
 

@@ -65,6 +65,7 @@ from .const import (
     MIHOME_CERT_EXPIRE_MARGIN, NETWORK_REFRESH_INTERVAL,
     OAUTH2_CLIENT_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
     DEFAULT_COVER_DEAD_ZONE_WIDTH)
+from .freshness import Freshness
 from .miot_cloud import MIoTHttpClient, MIoTOauthClient
 from .miot_error import MIoTClientError, MIoTErrorCode
 from .miot_mips import (
@@ -304,6 +305,11 @@ class MIoTClient:
             uuid=self._entry_data['uuid'],
             system_info=self._system_info,
             loop=self._main_loop)
+        self.freshness = Freshness(
+            read=self._http.get_props_async,
+            active=self.__measurement_active, route=self.__measurement_route,
+            deliver=lambda row: self.__on_prop_msg(row, None),
+            notify=self.__measurement_notify)
         # MIoT cert client
         self._cert = MIoTCert(
             storage=self._storage,
@@ -387,6 +393,7 @@ class MIoTClient:
     async def deinit_async(self) -> None:
         self._network.unsub_network_status(
             key=f'{self._uid}-{self._cloud_server}')
+        await self.freshness.close()
         # Cancel refresh props
         if self._refresh_props_timer:
             self._refresh_props_timer.cancel()
@@ -852,6 +859,40 @@ class MIoTClient:
             'client action failed, %s.%d.%d', did, siid, aiid)
         return []
 
+    def watch_measurement(self, key, name, label, current, normalize):
+        did, siid, piid = key
+        if (siid, piid) not in self.__cloud_property_overrides(did):
+            self.freshness.watch(key, name, label, current, normalize)
+
+    def __measurement_active(self, key):
+        did = key[0]
+        return (self._network.network_status and self._mips_cloud.mips_state
+                and self._device_list_cache.get(did, {}).get('online')
+                and self._sub_source_list.get(did) in self._mips_local)
+
+    def __measurement_route(self, key, enabled):
+        did, siid, piid = key
+        if enabled:
+            self.__sync_cloud_property_subscriptions(did)
+        elif self._mips_cloud.mips_state:
+            self._mips_cloud.unsub_prop(did=did, siid=siid, piid=piid)
+
+    def __measurement_notify(self, alerts):
+        if not self._persistence_notify:
+            return
+        language = self._entry_data.get(
+            'integration_language', DEFAULT_INTEGRATION_LANGUAGE)
+        chinese = language.startswith('zh')
+        title = ('米家传感器数据异常' if chinese
+                 else 'Xiaomi Home sensor data')
+        message = '\n'.join(alerts)
+        if chinese:
+            message = message.replace('(cloud fallback)', '(已切换至云端)').replace(
+                '(no recent data)', '(中枢和云端均无近期数据)')
+        self._persistence_notify(
+            f'xiaomi_home_measurements_{self._entry_id}',
+            title if alerts else None, message if alerts else None)
+
     def sub_prop(
         self, did: str, handler: Callable[[dict, Any], None],
         siid: Optional[int] = None, piid: Optional[int] = None,
@@ -875,6 +916,7 @@ class MIoTClient:
         topic = (
             f'{did}/p/'
             f'{"#" if siid is None or piid is None else f"{siid}/{piid}"}')
+        self.freshness.forget((did, siid, piid))
         if self._sub_tree.get(topic=topic):
             del self._sub_tree[topic]
         self.__sync_cloud_property_subscriptions(did)
@@ -884,7 +926,8 @@ class MIoTClient:
     @final
     def __cloud_property_overrides(self, did: str) -> tuple:
         model = self._device_list_cache.get(did, {}).get('model')
-        return CLOUD_PROPERTY_OVERRIDES.get(model, ())
+        fixed = CLOUD_PROPERTY_OVERRIDES.get(model, ())
+        return fixed + self.freshness.overrides(did)
 
     @final
     def __sync_cloud_property_subscriptions(self, did: str) -> list[tuple]:
@@ -897,7 +940,7 @@ class MIoTClient:
                     continue
                 self._mips_cloud.sub_prop(
                     did=did, siid=siid, piid=piid,
-                    handler=self.__on_prop_msg)
+                    handler=self.__on_prop_msg, handler_ctx='precise')
             elif connected:
                 self._mips_cloud.unsub_prop(did=did, siid=siid, piid=piid)
         return active
@@ -1031,7 +1074,8 @@ class MIoTClient:
         elif sub_from in self._mips_local:
             mips = self._mips_local[sub_from]
         if mips is not None:
-            mips.sub_prop(did=did, handler=self.__on_default_prop_msg)
+            mips.sub_prop(did=did, handler=self.__on_default_prop_msg,
+                          handler_ctx=sub_from)
             mips.sub_event(did=did, handler=self.__on_event_msg)
 
     @final
@@ -1069,6 +1113,8 @@ class MIoTClient:
         # Sub new
         self.__sub_from(from_new, did)
         self._sub_source_list[did] = from_new
+        if from_new == 'cloud':
+            self.freshness.cloud_primary(did)
         _LOGGER.info(
             'device sub changed, %s, from %s to %s', did, from_old, from_new)
 
@@ -1367,6 +1413,8 @@ class MIoTClient:
     def __on_default_prop_msg(self, params: dict, ctx: Any) -> None:
         did, siid, piid = (
             params.get('did'), params.get('siid'), params.get('piid'))
+        if ctx in self._mips_local and ctx == self._sub_source_list.get(did):
+            self.freshness.push((did, siid, piid), params.get('value'))
         if (
             (siid, piid) in self.__cloud_property_overrides(did)
             and self._sub_tree.get(topic=f'{did}/p/{siid}/{piid}')
@@ -1379,6 +1427,8 @@ class MIoTClient:
     @final
     def __on_prop_msg(self, params: dict, ctx: Any) -> None:
         """params MUST contain did, siid, piid, value"""
+        if ctx == 'precise' and not self.freshness.accept_cloud(params):
+            return
         # BLE device has no online/offline msg
         try:
             subs: list[MIoTClientSub] = list(self._sub_tree.iter_match(
@@ -1744,7 +1794,9 @@ class MIoTClient:
                 if key not in request_list:
                     continue
                 request_list.pop(key)
-                self.__on_prop_msg(params=result, ctx=None)
+                if (result['siid'], result['piid']) not in (
+                        self.freshness.overrides(result['did'])):
+                    self.__on_prop_msg(params=result, ctx=None)
             if request_list:
                 _LOGGER.info(
                     'refresh props failed, cloud, %s',
@@ -1825,7 +1877,10 @@ class MIoTClient:
                     # successful replies or escape the bounded retry handler.
                     continue
                 request_list.pop(key)
-                self.__on_prop_msg(params={**params, 'value': result}, ctx=None)
+                if (params['siid'], params['piid']) not in (
+                        self.freshness.overrides(params['did'])):
+                    self.__on_prop_msg(
+                        params={**params, 'value': result}, ctx=None)
                 succeed_once = True
         finally:
             # Retain failures on partial success, exceptions and cancellation.

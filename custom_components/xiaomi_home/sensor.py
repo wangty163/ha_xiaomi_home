@@ -119,6 +119,23 @@ class Sensor(MIoTPropertyEntity, SensorEntity):
         if spec.icon and not self.device_class:
             self._attr_icon = spec.icon
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (self.spec.readable and not self.spec.writable
+                and self.spec.format_ in (int, float) and not self._value_list):
+            self.miot_device.miot_client.watch_measurement(
+                (self.miot_device.did, self.service.iid, self.spec.iid),
+                self.spec.name, f'{self.miot_device.name} · {self._attr_name}',
+                lambda: self._value, self._normalize_measurement)
+
+    def _normalize_measurement(self, raw):
+        value = self.spec.eval_expr(self.spec.value_format(raw))
+        value = self.spec.value_precision(value)
+        if self._value_range and not (
+                self._value_range.min_ <= value <= self._value_range.max_):
+            return None
+        return value
+
     @property
     def native_value(self) -> Any:
         """Return the current value of the sensor."""
