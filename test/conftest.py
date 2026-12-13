@@ -39,6 +39,7 @@ def load_py_file():
     file_list = [
         'area.py',
         'common.py',
+        'freshness.py',
         'const.py',
         'miot_cloud.py',
         'miot_error.py',
